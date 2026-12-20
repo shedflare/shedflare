@@ -25,7 +25,8 @@ export function sessionStore(env: {
   ALLOWED_CLIENTS: string;
 }) {
   // Deliberately use the primary database, without D1 read-replica sessions.
-  // Every validation observes completed revocations; no positive session cache.
+  // Every validation here observes completed revocations. Consuming apps reuse a
+  // positive result for at most SESSION_CACHE_MS (see @shedflare/auth-client).
   const db = drizzle(env.AUTH_DB);
 
   async function loginSession(token: string) {
@@ -72,6 +73,57 @@ export function sessionStore(env: {
     return code;
   }
 
+  // The app session joined to its live owner login, for validation.
+  function sessionQuery(tokenHash: string, clientId: string, origin: string) {
+    return db
+      .select({ email: loginSessions.email, expiresAt: loginSessions.expiresAt })
+      .from(appSessions)
+      .innerJoin(loginSessions, eq(appSessions.loginId, loginSessions.tokenHash))
+      .where(
+        and(
+          eq(appSessions.tokenHash, tokenHash),
+          eq(appSessions.clientId, clientId),
+          eq(appSessions.origin, origin),
+          eq(loginSessions.email, normalizeEmail(env.OWNER_EMAIL)),
+          gt(loginSessions.expiresAt, Date.now()),
+        ),
+      )
+      .limit(1);
+  }
+
+  /** Silent sign-in: issue a handoff only if the SSO token is a live owner login, in one statement. */
+  async function handoffForLogin(
+    ssoToken: string,
+    input: { clientId: string; origin: string; challenge: string },
+  ): Promise<string | null> {
+    if (!isToken(ssoToken)) return null;
+    const code = randomToken();
+    const now = Date.now();
+    const [created] = await db
+      .insert(handoffs)
+      .select(
+        db
+          .select({
+            codeHash: sql<string>`${await hashToken(code)}`.as("code_hash"),
+            loginId: loginSessions.tokenHash,
+            clientId: sql<string>`${input.clientId}`.as("client_id"),
+            origin: sql<string>`${input.origin}`.as("origin"),
+            challenge: sql<string>`${input.challenge}`.as("challenge"),
+            expiresAt: sql<number>`${now + HANDOFF_TTL_MS}`.as("expires_at"),
+          })
+          .from(loginSessions)
+          .where(
+            and(
+              eq(loginSessions.tokenHash, await hashToken(ssoToken)),
+              eq(loginSessions.email, normalizeEmail(env.OWNER_EMAIL)),
+              gt(loginSessions.expiresAt, now),
+            ),
+          ),
+      )
+      .returning({ codeHash: handoffs.codeHash });
+    return created ? code : null;
+  }
+
   async function exchangeCode(input: ExchangeRequest): Promise<ExchangeResult> {
     const parsed = safeParse(ExchangeRequestSchema, input);
     if (!parsed.success) return { kind: "invalid" };
@@ -82,46 +134,44 @@ export function sessionStore(env: {
       !isToken(verifier)
     )
       return { kind: "invalid" };
-    // DELETE RETURNING consumes exactly once, including simultaneous exchanges.
-    const [grant] = await db
-      .delete(handoffs)
-      .where(
-        and(
-          eq(handoffs.codeHash, await hashToken(code)),
-          eq(handoffs.challenge, await hashToken(verifier)),
-          eq(handoffs.clientId, clientId),
-          eq(handoffs.origin, origin),
-          gt(handoffs.expiresAt, Date.now()),
-        ),
-      )
-      .returning();
-    if (!grant) return { kind: "invalid" };
     const token = randomToken();
-    // INSERT SELECT also checks the parent at the write boundary. Logout racing
-    // an exchange cannot create a session after its parent was revoked.
-    const [created] = await db
-      .insert(appSessions)
-      .select(
+    const tokenHash = await hashToken(token);
+    const now = Date.now();
+    const grant = and(
+      eq(handoffs.codeHash, await hashToken(code)),
+      eq(handoffs.challenge, await hashToken(verifier)),
+      eq(handoffs.clientId, clientId),
+      eq(handoffs.origin, origin),
+      gt(handoffs.expiresAt, now),
+    );
+    // One D1 batch is one serialized transaction: create the app session only
+    // from a matching live handoff whose parent login is still valid, consume
+    // that handoff, then read the session back. A simultaneous exchange runs
+    // after this one commits and finds no handoff; logout racing the exchange
+    // either precedes it (no parent) or cascades over the new session.
+    const [, , [session]] = await db.batch([
+      db.insert(appSessions).select(
         db
           .select({
-            tokenHash: sql<string>`${await hashToken(token)}`.as("token_hash"),
+            tokenHash: sql<string>`${tokenHash}`.as("token_hash"),
             loginId: loginSessions.tokenHash,
             clientId: sql<string>`${clientId}`.as("client_id"),
             origin: sql<string>`${origin}`.as("origin"),
           })
-          .from(loginSessions)
+          .from(handoffs)
+          .innerJoin(loginSessions, eq(handoffs.loginId, loginSessions.tokenHash))
           .where(
             and(
-              eq(loginSessions.tokenHash, grant.loginId),
+              grant,
               eq(loginSessions.email, normalizeEmail(env.OWNER_EMAIL)),
-              gt(loginSessions.expiresAt, Date.now()),
+              gt(loginSessions.expiresAt, now),
             ),
           ),
-      )
-      .returning();
-    if (!created) return { kind: "invalid" };
-    const result = await validateSession({ clientId, origin, token });
-    return result.kind === "authenticated" ? { ...result, token } : result;
+      ),
+      db.delete(handoffs).where(grant),
+      sessionQuery(tokenHash, clientId, origin),
+    ]);
+    return session ? { kind: "authenticated", session, token } : { kind: "invalid" };
   }
 
   async function validateSession(input: SessionRequest): Promise<SessionResult> {
@@ -130,20 +180,7 @@ export function sessionStore(env: {
     const { clientId, origin, token } = parsed.output;
     if (!isAllowedClient(env.ALLOWED_CLIENTS, clientId, origin) || !isToken(token))
       return { kind: "invalid" };
-    const [session] = await db
-      .select({ email: loginSessions.email, expiresAt: loginSessions.expiresAt })
-      .from(appSessions)
-      .innerJoin(loginSessions, eq(appSessions.loginId, loginSessions.tokenHash))
-      .where(
-        and(
-          eq(appSessions.tokenHash, await hashToken(token)),
-          eq(appSessions.clientId, clientId),
-          eq(appSessions.origin, origin),
-          eq(loginSessions.email, normalizeEmail(env.OWNER_EMAIL)),
-          gt(loginSessions.expiresAt, Date.now()),
-        ),
-      )
-      .limit(1);
+    const [session] = await sessionQuery(await hashToken(token), clientId, origin);
     return session ? { kind: "authenticated", session } : { kind: "invalid" };
   }
 
@@ -183,6 +220,7 @@ export function sessionStore(env: {
     loginSession,
     createLogin,
     createHandoff,
+    handoffForLogin,
     exchangeCode,
     validateSession,
     revokeSession,

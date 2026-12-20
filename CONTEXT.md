@@ -39,7 +39,10 @@ through an `AUTH` Worker service binding; `AUTH_URL` only directs the browser lo
 same-stage Auth unless Core resolves an explicit `productionAliases` entry for an existing legacy
 production deployment. Those entries preserve its ownership stage and hostname while using production
 Auth. Unlisted stages remain isolated; proof stages cannot be configured as production aliases.
-D1 primary reads enforce expiry and revocation on each request. State-bound, S256-protected
+Auth's D1 primary reads enforce expiry and revocation on each RPC. Each app Worker isolate reuses a
+successful validation for up to 30 seconds (`SESSION_CACHE_MS` in `@shedflare/auth-client`);
+logout clears the entry in the isolate that handles it, and other isolates follow within that window.
+OpenAuth's issuer is reused per Auth isolate. State-bound, S256-protected
 handoffs expire after 60 seconds and are atomically consumed. Logout revokes a central login and
 all linked app sessions. RPC failures return 503 without clearing credentials. The new flow never
 reads the former JWT/refresh cookies or legacy KV sessions; deployment requires a fresh sign-in.
