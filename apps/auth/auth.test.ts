@@ -22,6 +22,7 @@ let signingKey: CryptoKey;
 let cloudflareMode: "success" | "unavailable" | "invalid" = "success";
 const cloudflareCalls: Array<{ url: string; method: string }> = [];
 const cloudflareAccount = "a".repeat(32);
+let googleFetches = 0;
 
 async function bundle(entry: string) {
   const result = await build({
@@ -134,6 +135,11 @@ beforeAll(async () => {
               });
             return new WorkerResponse("Not found", { status: 404 });
           }
+          if (
+            request.url.startsWith("https://accounts.google.com/") ||
+            request.url.startsWith("https://www.googleapis.com/")
+          )
+            googleFetches += 1;
           if (request.url === "https://accounts.google.com/.well-known/openid-configuration")
             return WorkerResponse.json({
               issuer: "https://accounts.google.com",
@@ -303,6 +309,13 @@ async function session(appCookie: string, app = "money") {
   });
 }
 
+/** Auth's own answer for an app cookie, without the app's short positive cache. */
+async function authSession(appCookie: string, app = "money") {
+  return fetchWorker(app, `https://${app}.example.com/test/validate`, {
+    headers: { cookie: appCookie },
+  });
+}
+
 describe("opaque Auth sessions over native Worker RPC", () => {
   test("Google login and cross-app SSO issue opaque, scoped cookies; no credentials are stored in plaintext", async () => {
     const login = await signIn();
@@ -337,13 +350,18 @@ describe("opaque Auth sessions over native Worker RPC", () => {
     const handoff = await fetchWorker("auth", pending.headers.get("location") ?? "", {
       headers: { cookie: login.ssoCookie },
     });
+    // A cached positive validation in this app must not outlive its own logout.
+    expect((await session(login.appCookie)).status).toBe(200);
     const loggedOut = await fetchWorker("money", `${moneyOrigin}/api/auth/logout`, {
       method: "POST",
       headers: { cookie: login.appCookie, origin: moneyOrigin },
     });
     expect(loggedOut.status).toBe(303);
     expect((await session(login.appCookie)).status).toBe(401);
-    expect((await session(driveCookie, "drive")).status).toBe(401);
+    expect((await authSession(driveCookie, "drive")).status).toBe(401);
+    // Drive validated this cookie during its callback, so its isolate may keep
+    // accepting it until the positive cache entry (SESSION_CACHE_MS) expires.
+    expect((await session(driveCookie, "drive")).status).toBe(200);
     expect((await session(otherDevice.appCookie)).status).toBe(200);
     expect(
       (
@@ -361,6 +379,14 @@ describe("opaque Auth sessions over native Worker RPC", () => {
     );
   });
 
+  test("repeated Google sign-ins reuse OpenAuth's keys and Google's discovery and JWKS", async () => {
+    await signIn();
+    const before = googleFetches;
+    await signIn();
+    await signIn();
+    expect(googleFetches).toBe(before);
+  });
+
   test("Auth logout revokes existing app cookies", async () => {
     const login = await signIn();
     const result = await fetchWorker("auth", `${authOrigin}/logout`, {
@@ -368,14 +394,14 @@ describe("opaque Auth sessions over native Worker RPC", () => {
       headers: { cookie: login.ssoCookie, origin: authOrigin },
     });
     expect(result.status).toBe(303);
-    expect((await session(login.appCookie)).status).toBe(401);
+    expect((await authSession(login.appCookie)).status).toBe(401);
   });
 
   test("expired parent sessions cannot authenticate or produce new app sessions", async () => {
     const login = await signIn();
     const db = await runtime.getD1Database("AUTH_DB", "auth");
     await db.prepare("UPDATE login_sessions SET expires_at = 0").run();
-    expect((await session(login.appCookie)).status).toBe(401);
+    expect((await authSession(login.appCookie)).status).toBe(401);
   });
 
   test("callbacks reject absent/mismatched state without consuming a valid code, and codes cannot replay", async () => {

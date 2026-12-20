@@ -118,6 +118,34 @@ const LoginStateSchema = object({
   returnTo: nullable(string()),
 });
 
+// Each app Worker isolate briefly reuses a successful validation, so page loads and API
+// bursts don't each wait on Auth's D1 primary. Logout clears the entry in the isolate that
+// handles it; a revocation made in any other isolate, app or Auth reaches this one within
+// SESSION_CACHE_MS. Invalid results and RPC failures are never cached.
+export const SESSION_CACHE_MS = 30_000;
+const MAX_CACHED_SESSIONS = 64;
+const sessionCache = new Map<string, { session: Session; until: number }>();
+
+function cachedSession(key: string): Session | null {
+  const entry = sessionCache.get(key);
+  if (!entry) return null;
+  if (entry.until > Date.now()) return entry.session;
+  sessionCache.delete(key);
+  return null;
+}
+
+function cacheSession(key: string, session: Session) {
+  const until = Math.min(Date.now() + SESSION_CACHE_MS, session.expiresAt);
+  if (until <= Date.now()) return;
+  sessionCache.delete(key);
+  // Map iteration is insertion order: drop the oldest entry when full.
+  if (sessionCache.size >= MAX_CACHED_SESSIONS) {
+    const [oldest] = sessionCache.keys();
+    if (oldest !== undefined) sessionCache.delete(oldest);
+  }
+  sessionCache.set(key, { session, until });
+}
+
 export type HtmlGateResult =
   | { kind: "proceed"; session: Session | null; setCookies: string[] }
   | { kind: "redirect"; response: Response };
@@ -132,6 +160,10 @@ export function createAuthHandlers(env: AuthEnv) {
       httpOnly: false,
       maxAge: Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000)),
     });
+
+  // Keyed by client, origin and token hash; raw tokens are not retained.
+  const cacheKey = async (token: string) =>
+    `${client.clientId} ${client.origin} ${await hashToken(token)}`;
 
   async function rpc<A>(call: () => Promise<A>): Promise<A> {
     try {
@@ -156,8 +188,13 @@ export function createAuthHandlers(env: AuthEnv) {
     }
     const token = getCookie(request, SESSION_COOKIE);
     if (!token) return null;
+    const key = await cacheKey(token);
+    const cached = cachedSession(key);
+    if (cached) return cached;
     const result = await rpc(() => env.AUTH.validateSession({ ...client, token }));
-    return result.kind === "authenticated" ? result.session : null;
+    if (result.kind !== "authenticated") return null;
+    cacheSession(key, result.session);
+    return result.session;
   }
 
   async function requireSession(request: Request): Promise<Session> {
@@ -255,6 +292,8 @@ export function createAuthHandlers(env: AuthEnv) {
       }),
     );
     headers.append("Set-Cookie", hintCookie(result.session));
+    // The exchange just validated this session; the redirected page load reuses it.
+    cacheSession(await cacheKey(result.token), result.session);
     headers.set("Location", target.toString());
     return new Response(null, { status: 302, headers });
   }
@@ -263,7 +302,10 @@ export function createAuthHandlers(env: AuthEnv) {
     if (request.method !== "POST" || request.headers.get("origin") !== origin)
       return new Response("Forbidden", { status: 403 });
     const token = getCookie(request, SESSION_COOKIE);
-    if (token) await rpc(() => env.AUTH.revokeSession({ ...client, token }));
+    if (token) {
+      sessionCache.delete(await cacheKey(token));
+      await rpc(() => env.AUTH.revokeSession({ ...client, token }));
+    }
     const headers = new Headers({ Location: "/?error=no_session", "cache-control": "no-store" });
     for (const name of [SESSION_COOKIE, STATE_COOKIE])
       headers.append("Set-Cookie", clearCookie(name));

@@ -80,14 +80,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     if (!input) return new Response("Invalid login request", { status: 400 });
     const callback = new URL("/api/auth/callback", input.origin);
     callback.searchParams.set("state", input.appState);
-    const session = await store.loginSession(getCookie(request, SSO_COOKIE) ?? "");
-    if (session) {
-      const code = await store.createHandoff({
-        loginId: session.tokenHash,
-        clientId: input.clientId,
-        origin: input.origin,
-        challenge: input.challenge,
-      });
+    const code = await store.handoffForLogin(getCookie(request, SSO_COOKIE) ?? "", {
+      clientId: input.clientId,
+      origin: input.origin,
+      challenge: input.challenge,
+    });
+    if (code) {
       callback.searchParams.set("code", code);
       return redirect(callback);
     }

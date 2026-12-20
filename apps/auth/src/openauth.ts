@@ -32,7 +32,25 @@ const GoogleClaimsSchema = object({
 
 export type OpenAuthStorage = Parameters<typeof CloudflareStorage>[0]["namespace"];
 
-export function createLoginProvider(env: Env) {
+type LoginProvider = ReturnType<typeof buildLoginProvider>;
+const loginProviders = new WeakMap<Env, LoginProvider>();
+
+/**
+ * OpenAuth loads its KV keys and Google's discovery document and JWKS lazily,
+ * once per issuer. Reuse one issuer per Worker env so sign-ins skip those
+ * round trips; an unexpected failure drops it, since OpenAuth also keeps
+ * rejected loads.
+ */
+export function createLoginProvider(env: Env): LoginProvider {
+  let provider = loginProviders.get(env);
+  if (!provider) {
+    provider = buildLoginProvider(env);
+    loginProviders.set(env, provider);
+  }
+  return provider;
+}
+
+function buildLoginProvider(env: Env) {
   const store = sessionStore(env);
   const app = issuer({
     subjects,
@@ -145,6 +163,7 @@ export function createLoginProvider(env: Env) {
       ].includes(String(error.code));
     if (error instanceof OauthError || invalidToken)
       return new Response("Invalid Google login response. Please sign in again.", { status: 403 });
+    loginProviders.delete(env);
     return new Response("Authentication service unavailable. Please retry sign-in.", {
       status: 503,
       headers: { "retry-after": "5" },

@@ -19,9 +19,13 @@ See [Deployment Guide](docs/deployment.md) for configuration and the full-cutove
    the verifier. The code is bound to the app and origin.
 5. The app receives a random 256-bit session token in a Secure, HttpOnly, SameSite=Lax,
    host-only cookie. Only its SHA-256 hash is persisted. App sessions reference the central
-   login, whose fixed expiry is 30 days; there is no refresh or positive validation cache.
-6. Every protected request validates its token through RPC against the D1 primary. Logout
-   from any app or Auth revokes that central login and its linked sessions and pending codes.
+   login, whose fixed expiry is 30 days; there is no refresh token.
+6. Protected requests validate their token through RPC against the D1 primary. Each app
+   Worker isolate reuses a successful result for up to 30 seconds, so a page load and its API
+   burst usually share one Auth lookup. Logout from any app or Auth revokes that central login and its
+   linked sessions and pending codes at once in D1. The browser's cookie is cleared and the
+   isolate handling the logout drops its entry; any other isolate, of this or another app, may
+   accept a retained copy of the cookie until its entry expires.
    Other devices' independent logins remain active. Already accepted requests or open
    WebSockets are not forcibly terminated; subsequent authenticated requests are rejected.
 
